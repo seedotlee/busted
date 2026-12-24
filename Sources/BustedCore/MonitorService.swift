@@ -26,7 +26,6 @@ public final class MonitorService {
     private var settings: MonitoringSettings
     private var lastRules: IgnoreRules?
     private var interests = Set<String>()
-    private var watchPaths = Set<String>()
     private var pendingPaths = Set<String>()
     private var needsFull = false
     private var needsReset = false
@@ -34,6 +33,8 @@ public final class MonitorService {
     private var needsBaseline = false
     private var firstSignal: Date?
     private var pendingTask: DispatchWorkItem?
+    private var retryTask: DispatchWorkItem?
+    private var retryDelay: Double = 1
     private var resumeTask: DispatchWorkItem?
     private var sleeping = false
     private var closed = false
@@ -49,7 +50,7 @@ public final class MonitorService {
     public func willSleep() {
         queue.async { [weak self] in
             guard let self, !closed else { return }
-            sleeping = true; pendingTask?.cancel(); firstSignal = nil
+            sleeping = true; pendingTask?.cancel(); retryTask?.cancel(); retryTask = nil; firstSignal = nil
         }
     }
 
@@ -84,13 +85,35 @@ public final class MonitorService {
     public func performAction(_ action: ChangeAction, preview: ChangeActionPreview, completion: @escaping (Result<Void, Error>) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
+            do { try checkActionAvailable(action) } catch {
+                delivery.async { completion(.failure(error)) }
+                return
+            }
             let result = Result {
-                try self.checkActionAvailable(action)
                 try self.changeExecutor.perform(action, sources: self.settings.sources, known: self.state.snapshot, preview: preview)
             }
             // Reconcile even on error: a filesystem failure may have left a partial change.
-            handle(.manual)
-            delivery.async { completion(result) }
+            pendingPaths.insert(action.change.path)
+            let scanError = performScan()
+            let outcome = result.flatMap { _ -> Result<Void, Error> in
+                if let scanError {
+                    return .failure(ChangeActionError("文件操作已完成，但动态未能更新：\(scanError.localizedDescription)"))
+                }
+                let skill = self.state.snapshot.skills[action.change.path]
+                let verified: Bool
+                switch action {
+                case .remove: verified = skill == nil
+                case .restore:
+                    verified = skill.map { skill in
+                        action.change.files.allSatisfy { skill.files[$0.path]?.hash == $0.before?.hash }
+                    } ?? false
+                }
+                guard verified else {
+                    return .failure(ChangeActionError("文件操作已完成，但未能在动态中核对结果。请查看扫描诊断或重新扫描。"))
+                }
+                return .success(())
+            }
+            delivery.async { completion(outcome) }
         }
     }
 
@@ -114,10 +137,15 @@ public final class MonitorService {
         }
     }
 
-    public func clearHistory() {
+    public func clearHistory(completion: ((Result<Void, Error>) -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self, !closed else { return }
-            do { try getStore().clearHistory(); state.history = []; publish() } catch { fail(error) }
+            let result = Result { try self.getStore().clearHistory() }
+            switch result {
+            case .success: state.history = []; publish()
+            case .failure(let error): fail(error)
+            }
+            if let completion { delivery.async { completion(result) } }
         }
     }
 
@@ -130,7 +158,7 @@ public final class MonitorService {
 
     public func close() {
         queue.sync {
-            closed = true; pendingTask?.cancel(); resumeTask?.cancel()
+            closed = true; pendingTask?.cancel(); retryTask?.cancel(); resumeTask?.cancel()
             watcher.stop(); store = nil
         }
     }
@@ -170,8 +198,9 @@ public final class MonitorService {
     }
 
     private func suspendWatch() {
-        pendingTask?.cancel(); firstSignal = nil; pendingPaths.removeAll()
-        watcher.stop(); watchPaths.removeAll(); interests.removeAll()
+        pendingTask?.cancel(); retryTask?.cancel(); retryTask = nil
+        firstSignal = nil; pendingPaths.removeAll()
+        watcher.stop(); interests.removeAll()
     }
 
     private func receive(_ signal: FileSignal) {
@@ -209,8 +238,9 @@ public final class MonitorService {
         queue.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
-    private func performScan() {
-        pendingTask?.cancel(); firstSignal = nil
+    @discardableResult
+    private func performScan() -> Error? {
+        pendingTask?.cancel(); retryTask?.cancel(); retryTask = nil; firstSignal = nil
         let dirty: Set<String>? = needsFull || pendingPaths.isEmpty ? nil : pendingPaths
         let reset = needsReset
         pendingPaths.removeAll(); needsFull = false; needsReset = false
@@ -220,11 +250,12 @@ public final class MonitorService {
             let old = baseline ?? Snapshot()
             let scanner = Scanner()
             var scanned = scanner.scan(sources: settings.sources, rules: settings.rules, previous: old, dirtyPaths: dirty)
-            let requiresCatchup = reset || watchPaths != scanned.watchPaths
-            if install(scanned, force: reset), requiresCatchup {
-                // Recheck after the new stream is live; closes the scan/subscribe gap.
+            let previousRoots = watcher.roots
+            var watching = install(scanned, force: reset)
+            if watching && (reset || watcher.roots != previousRoots) {
+                // Only catch up for a real stream replacement, not a redundant child path.
                 scanned = scanner.scan(sources: settings.sources, rules: settings.rules, previous: scanned.snapshot)
-                _ = install(scanned, force: false)
+                watching = install(scanned, force: false)
             }
             let now = Date()
             let comparison = lastRules.map { oldRules in
@@ -239,7 +270,7 @@ public final class MonitorService {
             lastRules = settings.rules
             state.snapshot = scanned.snapshot; state.statuses = scanned.sourceStatuses; state.lastScan = now
             state.diagnostics = Array(scanned.diagnostics.prefix(100))
-            if watchPaths != scanned.watchPaths { state.diagnostics.append("文件监听无法启动。可以在菜单中手动重新扫描。") }
+            if !watching { state.diagnostics.append("文件监听无法启动。可以在菜单中手动重新扫描。") }
             let isPaused = settings.pause?.active(at: now) ?? false
             if let pause = settings.pause, !isPaused {
                 settings.pause = nil
@@ -247,16 +278,26 @@ public final class MonitorService {
             }
             let retained = Set(state.history.map(\.id))
             state.notification = isPaused ? nil : BatchPolicy.notification(for: events.filter { retained.contains($0.id) }, preferences: settings.notifications, at: now)
-            needsBaseline = false; needsOffline = false
+            needsBaseline = false; needsOffline = false; retryDelay = 1
             publish()
-        } catch { fail(error) }
+            return nil
+        } catch {
+            // The consumed dirty set was not durably reconciled. A full retry
+            // also reloads history if the commit succeeded but reading it failed.
+            needsFull = true
+            needsReset = reset
+            let task = DispatchWorkItem { [weak self] in self?.handle(.filesystem) }
+            retryTask = task
+            queue.asyncAfter(deadline: .now() + retryDelay, execute: task)
+            retryDelay = min(30, retryDelay * 2)
+            fail(error)
+            return error
+        }
     }
 
     private func install(_ scanned: ScanResult, force: Bool) -> Bool {
         interests = scanned.interests
-        let ok = watcher.replace(paths: scanned.watchPaths, force: force) { [weak self] signal in self?.receive(signal) }
-        watchPaths = ok ? scanned.watchPaths : []
-        return ok
+        return watcher.replace(paths: scanned.watchPaths, force: force) { [weak self] signal in self?.receive(signal) }
     }
 
     private func projected(_ old: Snapshot, onto next: Snapshot, oldRules: IgnoreRules) -> Snapshot {

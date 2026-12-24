@@ -114,7 +114,11 @@ public final class Store {
         }
     }
 
-    public func clearHistory() throws { try execute("DELETE FROM changes; VACUUM;") }
+    public func clearHistory() throws {
+        // secure_delete already erases the rows. Keep freed pages for reuse instead
+        // of making a successful clear depend on a second, fallible database rewrite.
+        try execute("DELETE FROM changes")
+    }
 
     private func encode<T: Encodable>(_ value: T) throws -> Data {
         let raw = try encoder.encode(value)

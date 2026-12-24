@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#233A5B"/>
+      <stop offset=".49" stop-color="#13263F"/>
+      <stop offset="1" stop-color="#081825"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".7" cy=".28" r=".72">
+      <stop stop-color="#328483" stop-opacity=".36"/>
+      <stop offset="1" stop-color="#328483" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#D0FFFF" stop-opacity=".29"/>
+      <stop offset="1" stop-color="#BDEDFC" stop-opacity=".06"/>
+    </linearGradient>
+    <linearGradient id="monogram" x2="0" y2="1">
+      <stop stop-color="#E7FFF7"/>
+      <stop offset="1" stop-color="#8EE4D1"/>
+    </linearGradient>
+    <path id="shape" d="M310 72H714C876 72 952 148 952 310V714C952 876 876 952 714 952H310C148 952 72 876 72 714V310C72 148 148 72 310 72Z"/>
+    <path id="letter" fill-rule="evenodd" d="M342 271H526C623 271 672 320 672 393C672 444 646 480 607 500C665 520 696 559 696 618C696 703 635 750 533 750H342C328 750 317 739 317 725V296C317 282 328 271 342 271ZM421 362V463H514C549 463 569 445 569 412C569 379 549 362 514 362H421ZM421 548V659H526C569 659 590 640 590 603C590 566 569 548 526 548H421Z"/>
+  </defs>
+  <use href="#shape" fill="#040D1C" opacity=".26" transform="translate(0 11)"/>
+  <use href="#shape" fill="url(#tile)"/>
+  <use href="#shape" fill="url(#light)"/>
+  <use href="#shape" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  <g fill="none" stroke="#72C2C4" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" opacity=".52">
+    <path d="M242 301V254Q242 228 268 228H315"/>
+    <path d="M242 724V771Q242 797 268 797H315"/>
+    <path d="M782 724V771Q782 797 756 797H709"/>
+    <path d="M700 228H747Q782 228 782 263V303"/>
+  </g>
+  <use href="#letter" fill="#031321" opacity=".52" transform="translate(0 8)"/>
+  <use href="#letter" fill="url(#monogram)"/>
+  <circle cx="777" cy="238" r="65" fill="#FFC46B" opacity=".14"/>
+  <circle cx="777" cy="238" r="37" fill="#FFD17E"/>
+</svg>

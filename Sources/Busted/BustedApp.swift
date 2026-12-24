@@ -42,7 +42,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             let handled = MainActor.assumeIsolated { self?.handleWindowShortcut(event) == true }
             return handled ? nil : event
         }
-        // Opening a detail window changes focus without a new click. Dismiss only on an outside click.
+        // The panel and its Diff window remain open together until an outside click.
         popover.behavior = .applicationDefined
         popover.delegate = self
         popover.contentSize = NSSize(width: 410, height: 550)
@@ -104,7 +104,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }) { popoverMouseMonitors.append(monitor) }
     }
 
-    func popoverDidClose(_ notification: Notification) { stopPopoverMouseMonitors() }
+    func popoverDidClose(_ notification: Notification) {
+        stopPopoverMouseMonitors()
+        model.cancelActivityOperation()
+    }
 
     private func stopPopoverMouseMonitors() {
         for monitor in popoverMouseMonitors { NSEvent.removeMonitor(monitor) }
@@ -116,7 +119,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         let panel = popover.contentViewController?.view.window
         var window = event.window
         while let current = window {
-            if current === panel { return }
+            if current === panel || current === detail { return }
             window = current.parent
         }
         if let button = statusItem.button, let buttonWindow = button.window, event.window === buttonWindow,
@@ -148,17 +151,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     private func paintStatus() {
         guard let button = statusItem?.button, let model else { return }
-        let name = model.paused ? "pause.circle" : model.alert ? "exclamationmark.shield" : "scope"
-        let glyph = NSImage(systemSymbolName: name, accessibilityDescription: nil)
-        let hasDot = model.unread > 0 && !model.paused && !model.settings.showCount
-        let icon = hasDot ? NSImage(size: NSSize(width: 20, height: 18), flipped: false) { _ in
-            glyph?.draw(in: NSRect(x: 0, y: 1, width: 16, height: 16))
-            NSColor.labelColor.setFill()
-            NSBezierPath(ovalIn: NSRect(x: 15, y: 12, width: 4.5, height: 4.5)).fill()
-            return true
-        } : glyph
-        icon?.isTemplate = true
-        button.image = icon
+        let icon: StatusIcon = model.paused ? .paused : model.alert ? .warning : .monitoring
+        button.image = icon.image(unreadDot: model.unread > 0 && !model.settings.showCount)
         button.imagePosition = .imageLeading
         button.title = model.settings.showCount && model.unread > 0 ? " \(min(999, model.unread))" : ""
         button.toolTip = "Busted · \(model.statusLabel) · \(model.unread) 条未读"
@@ -176,8 +170,29 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         current.contentViewController = host
         current.setContentSize(contentSize)
         if isNew { current.center() }
+        placeDetailBesidePopover(current)
         detail = current
         show(current)
+    }
+
+    private func placeDetailBesidePopover(_ window: NSWindow) {
+        guard popover.isShown, let panel = popover.contentViewController?.view.window,
+              let screen = panel.screen, window.frame.intersects(panel.frame) else { return }
+        let bounds = screen.visibleFrame
+        let frame = window.frame
+        guard frame.width <= bounds.width, frame.height <= bounds.height else { return }
+        let gap: CGFloat = 12
+        let x = min(max(frame.minX, bounds.minX), bounds.maxX - frame.width)
+        let y = min(max(frame.minY, bounds.minY), bounds.maxY - frame.height)
+        let origins = [
+            NSPoint(x: panel.frame.minX - gap - frame.width, y: y),
+            NSPoint(x: panel.frame.maxX + gap, y: y),
+            NSPoint(x: x, y: panel.frame.minY - gap - frame.height),
+            NSPoint(x: x, y: panel.frame.maxY + gap)
+        ]
+        if let origin = origins.first(where: { bounds.contains(NSRect(origin: $0, size: frame.size)) }) {
+            window.setFrameOrigin(origin)
+        }
     }
 
     private func showPreferences() {
@@ -208,7 +223,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             guard let self, update.lastScan != nil else { return }
             if !wrote {
                 guard update.snapshot.skills.count == 1, update.history.isEmpty else { finish("FAIL: initial scan was not a silent baseline"); return }
-                guard statusItem.button?.image != nil, popover.contentViewController != nil else { finish("FAIL: missing menu bar or popover"); return }
+                guard let image = statusItem.button?.image, popover.contentViewController != nil else {
+                    finish("FAIL: missing menu bar or popover"); return
+                }
+                guard image.isTemplate, image.representations.contains(where: { $0 is NSCustomImageRep }),
+                      image.size == NSSize(width: 18, height: 18) else {
+                    finish("FAIL: expected the compact Busted template icon in the menu bar"); return
+                }
                 wrote = true
                 do { try "# Changed\nextra\n".write(to: fixture.appendingPathComponent("skills/demo/SKILL.md"), atomically: true, encoding: .utf8) }
                 catch { finish("FAIL: \(error.localizedDescription)") }
@@ -234,12 +255,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         // Anchor the real popover to a visible test window: the menu bar can hide items when it is full.
         guard let preferences, let anchor = preferences.contentView else { completion(["missing popover test anchor"]); return }
         popover.animates = false
+        if let screen = preferences.screen {
+            // Leave enough space beside the panel to exercise placement on a typical laptop display.
+            preferences.setFrameOrigin(NSPoint(x: screen.visibleFrame.minX + 12, y: preferences.frame.minY))
+        }
         popover.show(relativeTo: NSRect(x: 16, y: anchor.bounds.midY, width: 24, height: 24), of: anchor, preferredEdge: .maxX)
         guard popover.isShown else { completion(["menu-bar popover did not open"]); return }
         model.open(change)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self, let detail = self.detail, detail.isVisible else { completion(["missing detail window"]); return }
             var failures: [String] = []
+            if !detail.canBecomeKey || (NSApp.isActive && !detail.isKeyWindow) {
+                failures.append("opening Diff did not give it keyboard focus")
+            }
             let size = detail.contentLayoutRect.size
             if size.width < 800 || size.height < 500 { failures.append("Diff window opened at \(size)") }
             if let split = detail.contentView.flatMap(self.findSplitView) {
@@ -252,6 +280,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                 failures.append("opening Diff dismissed the popover")
                 self.popover.show(relativeTo: NSRect(x: 16, y: anchor.bounds.midY, width: 24, height: 24), of: anchor, preferredEdge: .maxX)
             }
+            if let panel = self.popover.contentViewController?.view.window, let screen = panel.screen {
+                let available = screen.visibleFrame
+                let sideSpace = max(panel.frame.minX - available.minX, available.maxX - panel.frame.maxX)
+                if sideSpace >= detail.frame.width + 16 && available.height >= detail.frame.height {
+                    // Simulate a Diff previously dragged under the popover before opening another record.
+                    detail.setFrameOrigin(panel.frame.origin)
+                    self.model.open(change)
+                    if detail.frame.intersects(panel.frame) { failures.append("reopening Diff left it underneath the panel") }
+                    if !available.contains(detail.frame) { failures.append("adjacent Diff is clipped by the display") }
+                }
+            }
             self.checkOpenPopover(detail: detail, preferences: preferences) { completion(failures + $0) }
         }
     }
@@ -263,30 +302,30 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     private func checkOpenPopover(detail: NSWindow, preferences: NSWindow, completion: @escaping ([String]) -> Void) {
         guard popover.isShown else { completion(["menu-bar popover did not open"]); return }
-        guard let mouse = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 1, y: 1), modifierFlags: [],
-                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: preferences.windowNumber,
-                                            context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else {
-            completion(["could not create test mouse event"]); return
+        func mouseDown(in window: NSWindow) -> NSEvent? {
+            NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 1, y: 1), modifierFlags: [],
+                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                               context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
         }
-        NSApp.sendEvent(mouse)
+        guard let inDetail = mouseDown(in: detail), let outside = mouseDown(in: preferences),
+              let commandW = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                              timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: detail.windowNumber,
+                                              context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13) else {
+            completion(["could not create a window interaction event"]); return
+        }
+        NSApp.sendEvent(inDetail)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
-            let mouseFailed = self.popover.isShown
-            if mouseFailed { self.popover.performClose(nil) }
-            self.show(detail)
-            guard let commandW = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
-                                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: detail.windowNumber,
-                                                context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13) else {
-                completion(["could not create test key event"]); return
-            }
+            let dismissedByDiff = !self.popover.isShown
             NSApp.sendEvent(commandW)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                var failures: [String] = []
-                if mouseFailed { failures.append("outside click did not dismiss popover") }
-                if detail.isVisible { failures.append("Command-W did not close detail window") }
-                if !preferences.isVisible { failures.append("Command-W closed the wrong window") }
-                completion(failures)
-            }
+            var failures: [String] = []
+            if dismissedByDiff { failures.append("clicking Diff dismissed the popover") }
+            if detail.isVisible { failures.append("Command-W did not close detail window") }
+            if !preferences.isVisible { failures.append("Command-W closed the wrong window") }
+            if !dismissedByDiff && !self.popover.isShown { failures.append("Command-W closed the popover") }
+            NSApp.sendEvent(outside)
+            if self.popover.isShown { failures.append("outside click did not dismiss popover") }
+            completion(failures)
         }
     }
 
@@ -318,20 +357,50 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             guard let self, let added = update.history.first(where: { $0.name == "demo-added" && $0.kind == .added }),
                   let action = ChangeAction.forChange(added) else { return }
             self.model.onUpdate = nil
-            self.model.service.previewAction(action) { [weak self] result in
+            guard let anchor = self.preferences?.contentView else { finish("FAIL: missing popover test anchor"); return }
+            self.popover.show(relativeTo: NSRect(x: 16, y: anchor.bounds.midY, width: 24, height: 24), of: anchor, preferredEdge: .maxX)
+            guard self.popover.isShown else { finish("FAIL: activity panel did not open"); return }
+            let modalCheck = Timer(timeInterval: 0.05, repeats: true) { timer in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
-                    guard let preview = try? result.get() else { finish("FAIL: could not preview removal"); return }
-                    self.model.service.performAction(action, preview: preview) { [weak self] completed in
-                        MainActor.assumeIsolated {
-                            guard let self else { return }
-                            let recorded = self.model.state.history.filter { $0.name == "demo-added" }.map(\.kind)
-                            guard (try? completed.get()) != nil, !FileManager.default.fileExists(atPath: candidate.path),
-                                  Set(recorded) == [.added, .removed] else {
-                                finish("FAIL: removal did not preserve history or move the fixture"); return
-                            }
-                            finish("PASS: outside click, Command-W, native windows, live FSEvents, and change actions")
+                    if NSApp.modalWindow != nil {
+                        timer.invalidate()
+                        try? "FAIL: removal opened an app-modal alert".write(to: fixture.appendingPathComponent("result"), atomically: true, encoding: .utf8)
+                        NSApp.abortModal()
+                        DispatchQueue.main.async { NSApp.terminate(nil) }
+                    }
+                }
+            }
+            RunLoop.main.add(modalCheck, forMode: .modalPanel)
+            self.model.requestChangeAction(action)
+            self.awaitSmoke("missing in-panel removal confirmation", finish: finish, until: {
+                if case .confirm(.files) = self.model.activityOperation { return true }
+                return false
+            }) {
+                modalCheck.invalidate()
+                guard self.popover.isShown, FileManager.default.fileExists(atPath: candidate.path) else {
+                    finish("FAIL: panel closed or Skill removed before confirmation"); return
+                }
+                self.popover.close()
+                self.model.confirmActivityOperation()
+                guard self.model.activityOperation == nil, FileManager.default.fileExists(atPath: candidate.path) else {
+                    finish("FAIL: dismissing the panel did not cancel an unconfirmed removal"); return
+                }
+                self.popover.show(relativeTo: NSRect(x: 16, y: anchor.bounds.midY, width: 24, height: 24), of: anchor, preferredEdge: .maxX)
+                self.model.requestChangeAction(action)
+                self.awaitSmoke("missing second in-panel confirmation", finish: finish, until: {
+                    if case .confirm(.files) = self.model.activityOperation { return true }
+                    return false
+                }) {
+                    self.model.confirmActivityOperation()
+                    guard case .running(.files) = self.model.activityOperation else { finish("FAIL: removal has no progress state"); return }
+                    self.awaitSmoke("no removal result", finish: finish, until: { !self.model.activityActionBusy }) {
+                        let recorded = self.model.state.history.filter { $0.name == "demo-added" }.map(\.kind)
+                        guard case .feedback(_, isError: false) = self.model.activityOperation, self.popover.isShown,
+                              !FileManager.default.fileExists(atPath: candidate.path), Set(recorded) == [.added, .removed],
+                              !self.model.state.snapshot.skills.values.contains(where: { $0.name == "demo-added" }) else {
+                            finish("FAIL: removal did not refresh activity and inventory in the open panel"); return
                         }
+                        self.runClearActivitySmoke(fixture, finish: finish)
                     }
                 }
             }
@@ -340,5 +409,45 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             try FileManager.default.createDirectory(at: candidate, withIntermediateDirectories: false)
             try "# New fixture\n".write(to: candidate.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
         } catch { finish("FAIL: \(error.localizedDescription)") }
+    }
+
+    private func runClearActivitySmoke(_ fixture: URL, finish: @escaping (String) -> Void) {
+        let before = model.state.snapshot
+        let history = model.state.history.map(\.id)
+        model.requestClearActivity()
+        guard case .confirm(.clearHistory) = model.activityOperation, model.state.history.map(\.id) == history else {
+            finish("FAIL: clearing history did not wait for confirmation"); return
+        }
+        model.cancelActivityOperation()
+        guard model.activityOperation == nil, model.state.history.map(\.id) == history else {
+            finish("FAIL: cancelling clear changed history"); return
+        }
+        model.requestClearActivity()
+        model.confirmActivityOperation()
+        awaitSmoke("no clear history result", finish: finish, until: { !self.model.activityActionBusy }) {
+            guard case .feedback(_, isError: false) = self.model.activityOperation,
+                  self.popover.isShown, self.model.state.history.isEmpty, self.model.state.snapshot == before,
+                  (try? String(contentsOf: fixture.appendingPathComponent("skills/demo/SKILL.md"), encoding: .utf8)) == "# Baseline\n" else {
+                finish("FAIL: clearing history closed the panel or changed the baseline or Skill files"); return
+            }
+            do {
+                let store = try Store(url: fixture.appendingPathComponent("history.sqlite"))
+                guard try store.history().isEmpty, try store.loadSnapshot() == before else {
+                    finish("FAIL: clearing history did not preserve the persisted baseline"); return
+                }
+            } catch { finish("FAIL: reading history after clear: \(error)"); return }
+            finish("PASS: window shortcuts, outside dismissal, live FSEvents, inline removal and clear history")
+        }
+    }
+
+    private func awaitSmoke(_ failure: String, finish: @escaping (String) -> Void,
+                            until condition: @escaping () -> Bool, then next: @escaping () -> Void) {
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        func check() {
+            if condition() { next() }
+            else if ProcessInfo.processInfo.systemUptime >= deadline { finish("FAIL: \(failure)") }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { check() } }
+        }
+        check()
     }
 }

@@ -19,6 +19,41 @@ struct AppSettings: Codable {
     }
 }
 
+enum ActivityCommand {
+    case clearHistory
+    case files(ChangeAction, ChangeActionPreview)
+
+    var title: String {
+        switch self {
+        case .clearHistory: "清空历史记录"
+        case .files(let action, _): action.title
+        }
+    }
+
+    var progress: String {
+        switch self {
+        case .clearHistory: "正在清空历史…"
+        case .files(.remove, _): "正在移除…"
+        case .files(.restore, _): "正在还原…"
+        }
+    }
+
+    var success: String {
+        switch self {
+        case .clearHistory: "历史记录已清空。"
+        case .files(.remove, _): "Skill 已移到废纸篓。"
+        case .files(.restore, _): "已还原本次变更。"
+        }
+    }
+}
+
+enum ActivityOperation {
+    case checking(UUID)
+    case confirm(ActivityCommand)
+    case running(ActivityCommand)
+    case feedback(String, isError: Bool)
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var settings: AppSettings {
@@ -31,7 +66,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var state = MonitorUpdate()
     @Published var permission = UNAuthorizationStatus.notDetermined { didSet { onVisualChange?() } }
     @Published var noticeError: String?
-    @Published private(set) var changeActionBusy = false
+    @Published private(set) var activityOperation: ActivityOperation?
+    var activityActionBusy: Bool {
+        switch activityOperation {
+        case .checking, .confirm, .running: true
+        default: false
+        }
+    }
     let isSmoke: Bool
     var service: MonitorService!
     var onVisualChange: (() -> Void)?
@@ -103,74 +144,45 @@ final class AppModel: ObservableObject {
     func open(_ change: Change) { present([change], preferred: change.id) }
 
     func requestChangeAction(_ action: ChangeAction) {
-        guard !changeActionBusy else { return }
-        changeActionBusy = true
+        guard !activityActionBusy, !stopped else { return }
+        let request = UUID()
+        activityOperation = .checking(request)
         service.previewAction(action) { [weak self] result in
-            MainActor.assumeIsolated { self?.confirmChangeAction(action, result: result) }
-        }
-    }
-
-    private func confirmChangeAction(_ action: ChangeAction, result: Result<ChangeActionPreview, Error>) {
-        do {
-            let preview = try result.get()
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "\(action.title)：\(action.change.name)？"
-            switch action {
-            case .remove: alert.informativeText = "将下方目录移到废纸篓。历史记录会保留。"
-            case .restore: alert.informativeText = "只还原下方列出的 \(preview.files.count) 个文件。被替换或撤走的文件会移到废纸篓；检测到后续修改时停止。"
-            }
-            alert.accessoryView = actionFilesView(preview, action: action)
-            let cancel = alert.addButton(withTitle: "取消")
-            cancel.keyEquivalent = "\r"
-            let confirm = alert.addButton(withTitle: action.title)
-            confirm.keyEquivalent = ""
-            confirm.hasDestructiveAction = true
-            NSApp.activate()
-            guard alert.runModal() == .alertSecondButtonReturn else { changeActionBusy = false; return }
-            service.performAction(action, preview: preview) { [weak self] outcome in
-                MainActor.assumeIsolated {
-                    self?.changeActionBusy = false
-                    if case .failure(let error) = outcome { self?.showChangeActionError(action, error: error) }
+            MainActor.assumeIsolated {
+                guard let self, case .checking(request) = self.activityOperation else { return }
+                switch result {
+                case .success(let preview): self.activityOperation = .confirm(.files(action, preview))
+                case .failure(let error): self.activityOperation = .feedback(error.localizedDescription, isError: true)
                 }
             }
-        } catch {
-            changeActionBusy = false
-            showChangeActionError(action, error: error)
         }
     }
 
-    private func showChangeActionError(_ action: ChangeAction, error: Error) {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "未完成：\(action.title)"
-        alert.informativeText = error.localizedDescription
-        alert.addButton(withTitle: "好")
-        NSApp.activate()
-        alert.runModal()
+    func requestClearActivity() {
+        guard !activityActionBusy, !state.history.isEmpty else { return }
+        activityOperation = .confirm(.clearHistory)
     }
 
-    private func actionFilesView(_ preview: ChangeActionPreview, action: ChangeAction) -> NSView {
-        let lines: [String]
-        switch action {
-        case .remove: lines = [preview.path]
-        case .restore:
-            lines = [preview.path, ""] + action.change.files.map { file in
-                let verb = file.before == nil ? "撤走新增" : file.after == nil ? "恢复删除" : "恢复内容"
-                return "\(verb)  \(file.path)"
+    func cancelActivityOperation() {
+        if case .running = activityOperation { return }
+        activityOperation = nil
+    }
+
+    func confirmActivityOperation() {
+        guard case .confirm(let command) = activityOperation else { return }
+        activityOperation = .running(command)
+        let complete: (Result<Void, Error>) -> Void = { [weak self] result in
+            MainActor.assumeIsolated {
+                switch result {
+                case .success: self?.activityOperation = .feedback(command.success, isError: false)
+                case .failure(let error): self?.activityOperation = .feedback(error.localizedDescription, isError: true)
+                }
             }
         }
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 390, height: CGFloat(min(155, max(40, lines.count * 19 + 10)))))
-        scroll.borderType = .bezelBorder
-        scroll.hasVerticalScroller = true
-        let text = NSTextView(frame: scroll.bounds)
-        text.isEditable = false; text.isRichText = false
-        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        text.textContainerInset = NSSize(width: 6, height: 5)
-        text.autoresizingMask = [.width]
-        text.string = lines.joined(separator: "\n")
-        scroll.documentView = text
-        return scroll
+        switch command {
+        case .clearHistory: service.clearHistory(completion: complete)
+        case .files(let action, let preview): service.performAction(action, preview: preview, completion: complete)
+        }
     }
     func openBatch(_ id: UUID, preferred: UUID? = nil) { present(state.history.filter { $0.batchID == id }, preferred: preferred) }
     func openSystemNotifications() {

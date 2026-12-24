@@ -34,6 +34,10 @@ struct PopoverView: View {
             Divider()
             if tab == .changes { changes } else { assets }
             Divider()
+            if let operation = model.activityOperation {
+                activityStatus(operation)
+                Divider()
+            }
             footer
         }
         .frame(width: 410, height: 550)
@@ -187,6 +191,76 @@ struct PopoverView: View {
             }
         }
     }
+    private func activityStatus(_ operation: ActivityOperation) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch operation {
+            case .checking:
+                HStack {
+                    operationProgress("正在检查 Skill…")
+                    Spacer()
+                    Button("取消", action: model.cancelActivityOperation)
+                }
+            case .confirm(let command):
+                switch command {
+                case .clearHistory:
+                    Text("清空全部历史记录？").font(.subheadline.weight(.semibold))
+                    Text("删除保存的事件与 Diff，不影响 Skill 文件或扫描基线。").foregroundStyle(.secondary)
+                case .files(let action, let preview):
+                    Text("\(action.title)：\(action.change.name)？").font(.subheadline.weight(.semibold))
+                    switch action {
+                    case .remove: Text("将下方目录移到废纸篓。历史记录会保留。").foregroundStyle(.secondary)
+                    case .restore: Text("只还原下方列出的 \(preview.files.count) 个文件。被替换或撤走的文件会移到废纸篓。").foregroundStyle(.secondary)
+                    }
+                    ViewThatFits(in: .vertical) {
+                        actionPaths(action, preview: preview)
+                        ScrollView { actionPaths(action, preview: preview) }
+                    }
+                    .frame(maxHeight: 108)
+                }
+                HStack {
+                    Spacer()
+                    Button("取消", action: model.cancelActivityOperation).keyboardShortcut(.cancelAction)
+                    Button(command.title, role: .destructive, action: model.confirmActivityOperation)
+                }
+            case .running(let command):
+                operationProgress(command.progress)
+            case .feedback(let message, let isError):
+                HStack(alignment: .top) {
+                    Label(message, systemImage: isError ? "exclamationmark.circle" : "checkmark.circle")
+                        .foregroundStyle(isError ? Color.orange : Color.secondary)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button(action: model.cancelActivityOperation) { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).accessibilityLabel("关闭操作提示")
+                }
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 13).padding(.vertical, 9)
+        .background(.quaternary.opacity(0.6))
+    }
+
+    private func operationProgress(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(message)
+        }
+    }
+
+    private func actionPaths(_ action: ChangeAction, preview: ChangeActionPreview) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            PathText(preview.path)
+            if case .restore = action {
+                ForEach(action.change.files) { file in
+                    let verb = file.before == nil ? "撤走新增" : file.after == nil ? "恢复删除" : "恢复内容"
+                    PathText("\(verb)  \(file.path)")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var footer: some View {
         HStack {
             HStack(spacing: 0) {
@@ -195,6 +269,10 @@ struct PopoverView: View {
                 else { Text("尚未完成") }
             }
             Spacer()
+            if tab == .changes {
+                Button("清空历史…", action: model.requestClearActivity)
+                    .disabled(model.state.history.isEmpty || model.activityActionBusy)
+            }
             Button("重新扫描", action: model.rescan).disabled(model.stopped)
             Button("退出") { NSApp.terminate(nil) }
         }
@@ -246,7 +324,7 @@ private struct FeedRow: View {
         if let action = ChangeAction.forChange(change) {
             Divider()
             Button(action.title + "…", role: .destructive) { model.requestChangeAction(action) }
-                .disabled(model.changeActionBusy || model.stopped)
+                .disabled(model.activityActionBusy || model.stopped)
         }
     }
 }

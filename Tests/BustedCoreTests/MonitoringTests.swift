@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import BustedCore
 
@@ -59,6 +60,159 @@ final class BatchPolicyTests: XCTestCase {
 }
 
 final class FileMonitoringTests: XCTestCase {
+    func testRemovalReconcilesBeforeRehashingAnUnrelatedSkill() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let tools = root.appendingPathComponent("skills")
+        let sibling = tools.appendingPathComponent("existing/SKILL.md")
+        let candidate = tools.appendingPathComponent("candidate")
+        try fm.createDirectory(at: sibling.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("before\n".utf8).write(to: sibling)
+        let moved = root.appendingPathComponent("fixture-trash")
+        let executor = ChangeActionExecutor { url in
+            try fm.moveItem(at: url, to: moved)
+            try Data("after\n".utf8).write(to: sibling)
+        }
+        let baseline = expectation(description: "silent initial baseline")
+        let addition = expectation(description: "tracked addition")
+        let removal = expectation(description: "successful file action completes after publishing removal")
+        let manualScan = expectation(description: "unrelated content recorded on later scan")
+        var latest = MonitorUpdate()
+        var added: Change?
+        let service = MonitorService(settings: MonitoringSettings(sources: [WatchSource(path: tools.path, label: "Test")]),
+                                     database: root.appendingPathComponent("data/history.sqlite"), changeExecutor: executor) { update in
+            if latest.lastScan == nil, update.lastScan != nil { baseline.fulfill() }
+            if added == nil, let change = update.history.first(where: { $0.name == "candidate" && $0.kind == .added }) {
+                added = change; addition.fulfill()
+            }
+            if !latest.history.contains(where: { $0.name == "existing" && $0.kind == .core }),
+               update.history.contains(where: { $0.name == "existing" && $0.kind == .core }) { manualScan.fulfill() }
+            latest = update
+        }
+        defer { service.close() }
+        service.request(reason: .initial)
+        wait(for: [baseline], timeout: 5)
+        try fm.createDirectory(at: candidate, withIntermediateDirectories: false)
+        try Data("candidate\n".utf8).write(to: candidate.appendingPathComponent("SKILL.md"))
+        service.request(reason: .manual)
+        wait(for: [addition], timeout: 5)
+        let action = try XCTUnwrap(ChangeAction.forChange(try XCTUnwrap(added)))
+        service.previewAction(action) { result in
+            guard case .success(let preview) = result else { XCTFail("could not preview removal: \(result)"); removal.fulfill(); return }
+            service.performAction(action, preview: preview) { result in
+                if case .failure(let error) = result { XCTFail("removal failed: \(error)") }
+                XCTAssertTrue(fm.fileExists(atPath: moved.path))
+                XCTAssertEqual(Set(latest.history.filter { $0.name == "candidate" }.map(\.kind)), [.added, .removed])
+                XCTAssertEqual(latest.snapshot.skills.values.first { $0.name == "existing" }?.files["SKILL.md"]?.text, "before\n")
+                XCTAssertFalse(latest.snapshot.skills.values.contains { $0.name == "candidate" })
+                removal.fulfill()
+            }
+        }
+        wait(for: [removal], timeout: 5)
+        service.request(reason: .manual)
+        wait(for: [manualScan], timeout: 5)
+        XCTAssertEqual(latest.snapshot.skills.values.first { $0.name == "existing" }?.files["SKILL.md"]?.text, "after\n")
+    }
+
+    func testRemovalRetriesReconciliationAfterTransientDatabaseLock() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let tools = root.appendingPathComponent("skills")
+        let candidate = tools.appendingPathComponent("candidate")
+        let database = root.appendingPathComponent("data/history.sqlite")
+        try fm.createDirectory(at: tools, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        var lock: OpaquePointer?
+        defer { sqlite3_close(lock) }
+        let executor = ChangeActionExecutor { url in
+            guard sqlite3_exec(lock, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw CocoaError(.fileWriteUnknown) }
+            try fm.moveItem(at: url, to: root.appendingPathComponent("fixture-trash"))
+        }
+        let baseline = expectation(description: "initial baseline")
+        let addition = expectation(description: "tracked addition")
+        let failedScan = expectation(description: "reported reconciliation failure")
+        let retried = expectation(description: "removal recorded without an explicit rescan")
+        retried.assertForOverFulfill = false
+        var initial = false
+        var added: Change?
+        // Keep normal listening, but debounce later filesystem signals beyond this test.
+        var settings = MonitoringSettings(sources: [WatchSource(path: tools.path, label: "Test")])
+        settings.debounceSeconds = 10
+        let service = MonitorService(settings: settings, database: database, changeExecutor: executor) { update in
+            if !initial, update.lastScan != nil { initial = true; baseline.fulfill() }
+            if added == nil, let item = update.history.first(where: { $0.kind == .added }) { added = item; addition.fulfill() }
+            if update.history.contains(where: { $0.kind == .removed }) { retried.fulfill() }
+        }
+        defer { service.close() }
+        service.request(reason: .initial)
+        wait(for: [baseline], timeout: 5)
+        XCTAssertEqual(sqlite3_open_v2(database.path, &lock, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil), SQLITE_OK)
+        try fm.createDirectory(at: candidate, withIntermediateDirectories: false)
+        try Data("candidate\n".utf8).write(to: candidate.appendingPathComponent("SKILL.md"))
+        service.request(reason: .manual)
+        wait(for: [addition], timeout: 5)
+        let action = try XCTUnwrap(ChangeAction.forChange(try XCTUnwrap(added)))
+        service.previewAction(action) { result in
+            guard case .success(let preview) = result else { XCTFail("could not preview removal: \(result)"); failedScan.fulfill(); return }
+            service.performAction(action, preview: preview) { result in
+                if case .success = result { XCTFail("reported success without persisting the removal") }
+                XCTAssertFalse(fm.fileExists(atPath: candidate.path))
+                XCTAssertEqual(sqlite3_exec(lock, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+                failedScan.fulfill()
+            }
+        }
+        wait(for: [failedScan, retried], timeout: 8, enforceOrder: true)
+    }
+
+    func testRestoreReportsWhenAnotherFilePreventsReconciliation() throws {
+        try XCTSkipIf(geteuid() == 0, "The fixture relies on file read permissions")
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let tools = root.appendingPathComponent("skills")
+        let skill = tools.appendingPathComponent("candidate")
+        let instruction = skill.appendingPathComponent("SKILL.md")
+        let unreadable = skill.appendingPathComponent("references.md")
+        try fm.createDirectory(at: skill, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("before\n".utf8).write(to: instruction)
+        let executor = ChangeActionExecutor { url in
+            try fm.moveItem(at: url, to: root.appendingPathComponent("fixture-trash"))
+            try Data("not readable\n".utf8).write(to: unreadable)
+            try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: unreadable.path)
+        }
+        let baseline = expectation(description: "initial baseline")
+        let modification = expectation(description: "tracked modification")
+        let restored = expectation(description: "restore completed with a reconciliation error")
+        var initial = false
+        var edited: Change?
+        let service = MonitorService(settings: MonitoringSettings(sources: [WatchSource(path: tools.path, label: "Test")]),
+                                     database: root.appendingPathComponent("data/history.sqlite"), changeExecutor: executor) { update in
+            if !initial, update.lastScan != nil { initial = true; baseline.fulfill() }
+            if edited == nil, let item = update.history.first(where: { $0.kind == .core }) { edited = item; modification.fulfill() }
+        }
+        defer { service.close() }
+        service.request(reason: .initial)
+        wait(for: [baseline], timeout: 5)
+        try Data("after\n".utf8).write(to: instruction)
+        service.request(reason: .manual)
+        wait(for: [modification], timeout: 5)
+        let action = try XCTUnwrap(ChangeAction.forChange(try XCTUnwrap(edited)))
+        service.previewAction(action) { result in
+            guard case .success(let preview) = result else { XCTFail("could not preview restore: \(result)"); restored.fulfill(); return }
+            service.performAction(action, preview: preview) { result in
+                XCTAssertEqual(try? String(contentsOf: instruction, encoding: .utf8), "before\n")
+                guard case .failure(let error) = result else {
+                    XCTFail("reported success even though the restored Skill could not be rescanned")
+                    restored.fulfill(); return
+                }
+                XCTAssertTrue(error.localizedDescription.contains("动态"))
+                restored.fulfill()
+            }
+        }
+        wait(for: [restored], timeout: 5)
+    }
+
     func testExpiredFullPauseIsReturnedForRemovalOnlyAfterRebaselining() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let skill = root.appendingPathComponent("skills/demo")

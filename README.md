@@ -19,6 +19,10 @@ Busted is a native macOS menu-bar app that shows what changed in your local agen
 
 [View the settings screenshot](docs/screenshots/settings.png).
 
+## Download
+
+Download the Apple Silicon DMG from [GitHub Releases](https://github.com/seedotlee/busted/releases/latest). The DMG is ad hoc signed and not notarized. Gatekeeper may block a downloaded copy; if it does, build locally from the source below rather than disabling system protections.
+
 ## Build and run
 
 Install Xcode with the macOS 26 SDK (or newer) and Swift 6.2 or later. From the repository root:
@@ -31,7 +35,7 @@ swift test
 ./scripts/package.sh
 ```
 
-The script creates `dist/Busted.app` and `dist/Busted-1.0.0-arm64.dmg`. Open the local DMG, drag Busted into Applications, then launch it. Look for the crosshair icon in the menu bar; Busted does not appear in the Dock. On first launch it asks for notification permission. You can decline and still use the activity feed and diffs.
+The script creates `dist/Busted.app` and `dist/Busted-1.0.0-arm64.dmg`. Open the local DMG, drag Busted into Applications, then launch it. Look for the outlined B icon in the menu bar; Busted does not appear in the Dock. On first launch it asks for notification permission. You can decline and still use the activity feed and diffs.
 
 ```bash
 ./scripts/verify-package.sh
@@ -47,6 +51,6 @@ Local builds are **ad hoc signed** by default and are not notarized. A DMG trans
 
 ## Local data
 
-Busted does not execute skill scripts or send data over the network. Monitoring is read-only unless you confirm a Trash or restore action. Change snapshots are stored in `~/Library/Application Support/Busted/history.sqlite`. Supported UTF-8 text files up to 512 KiB can be diffed; larger or non-text files are tracked by metadata and SHA-256. By default, Busted keeps at most 200 records and deletes records older than 30 days. Clearing history leaves your skill files and the current baseline untouched.
+Busted does not execute skill scripts or send data over the network. Monitoring is read-only unless you confirm a Trash or restore action. Change snapshots are stored in `~/Library/Application Support/Busted/history.sqlite`. Supported UTF-8 text files up to 512 KiB can be diffed; larger or non-text files are tracked by metadata and SHA-256. By default, Busted keeps at most 200 records and deletes records older than 30 days. To delete the saved events and diffs, choose **Clear History…** at the bottom of the activity feed and confirm. This leaves your skill files and the current baseline untouched.
 
 Snapshots may contain private file contents. Diagnostic exports omit snapshots and diffs but can include local paths and directory names.

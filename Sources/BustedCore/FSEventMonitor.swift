@@ -11,7 +11,7 @@ public struct FileSignal {
 public final class FSEventMonitor {
     private let queue: DispatchQueue
     private var stream: FSEventStreamRef?
-    private var roots = Set<String>()
+    private(set) var roots = Set<String>()
     private var onChange: ((FileSignal) -> Void)?
 
     public init(queue: DispatchQueue) { self.queue = queue }
