@@ -35,7 +35,7 @@ swift test
 ./scripts/package.sh
 ```
 
-The script creates `dist/Busted.app` and `dist/Busted-1.0.0-arm64.dmg`. Open the local DMG, drag Busted into Applications, then launch it. Look for the outlined B icon in the menu bar; Busted does not appear in the Dock. On first launch it asks for notification permission. You can decline and still use the activity feed and diffs.
+The script creates `dist/Busted.app` and `dist/Busted-<version>-arm64.dmg`. Open the local DMG, drag Busted into Applications, then launch it. Look for the outlined B icon in the menu bar; Busted does not appear in the Dock. On first launch it asks for notification permission. You can decline and still use the activity feed and diffs.
 
 ```bash
 ./scripts/verify-package.sh

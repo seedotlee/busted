@@ -28,7 +28,7 @@ swift test
 ./scripts/package.sh
 ```
 
-生成 `dist/Busted.app` 和 `dist/Busted-1.0.0-arm64.dmg`。验证产物的系统版本、架构、签名和磁盘映像：
+生成 `dist/Busted.app` 和 `dist/Busted-<版本号>-arm64.dmg`。验证产物的系统版本、架构、签名和磁盘映像：
 
 ```bash
 ./scripts/verify-package.sh

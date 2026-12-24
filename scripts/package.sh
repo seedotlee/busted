@@ -3,6 +3,8 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
 [[ $(uname -sm) == 'Darwin arm64' ]] || { printf 'Build Busted on an Apple Silicon Mac.\n' >&2; exit 1; }
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
+dmg="Busted-$version-arm64.dmg"
 swift build -c release --arch arm64 --product Busted
 bin=$(swift build -c release --arch arm64 --show-bin-path)/Busted
 [[ $(/usr/bin/lipo -archs "$bin") == arm64 ]]
@@ -26,10 +28,10 @@ done
 /usr/bin/codesign --force --sign "${BUSTED_SIGN_IDENTITY:--}" --options runtime "$app"
 /usr/bin/codesign --verify --strict "$app"
 ln -s /Applications "$stage/image/Applications"
-/usr/bin/hdiutil create -fs HFS+ -format UDZO -volname Busted -srcfolder "$stage/image" "$stage/Busted-1.0.0-arm64.dmg"
+/usr/bin/hdiutil create -fs HFS+ -format UDZO -volname Busted -srcfolder "$stage/image" "$stage/$dmg"
 [[ ! -d dist/Busted.app || -f dist/Busted.app/Contents/MacOS/Busted ]] || { printf 'Refusing to replace an unexpected app bundle.\n' >&2; exit 1; }
 /usr/bin/ditto "$app" "$stage/Busted.app"
 if [[ -e dist/Busted.app ]]; then mv dist/Busted.app "$stage/previous.app"; fi
 mv "$stage/Busted.app" "$repo/dist/Busted.app"
-mv -f "$stage/Busted-1.0.0-arm64.dmg" "$repo/dist/Busted-1.0.0-arm64.dmg"
-printf '\nBuilt dist/Busted.app and dist/Busted-1.0.0-arm64.dmg\n'
+mv -f "$stage/$dmg" "$repo/dist/$dmg"
+printf '\nBuilt dist/Busted.app and dist/%s\n' "$dmg"

@@ -1,9 +1,9 @@
 # Diff window focus
 
-Opening a change from the menu-bar panel brings the Diff to keyboard focus and keeps the panel open. If the windows would overlap, place the Diff adjacent to the panel where its full current size fits in the same display's visible area. Preserve the size and normal window level; do not pin the Diff above other apps or reposition it on a simple click. If there is no room, permit overlap rather than clipping or shrinking the Diff.
+Opening a change from the menu-bar panel immediately dismisses the popover, activates Busted, and brings the Diff window forward at the standard `.normal` window level with keyboard focus—matching the Settings window behavior. When creating a new Diff (or Settings) window, center it on the display where the popover was opened.
 
-Treat both the menu-bar panel and its Diff window as inside for outside-click dismissal. A click on other windows still dismisses the panel. The status item can still explicitly toggle the panel, and Command-W on the Diff closes only the Diff.
+If the menu-bar panel is reopened while Diff is already visible, clicking inside Diff (or outside the panel) immediately dismisses the popover and focuses Diff. Inline actions inside the panel (remove Skill, restore files, clear history, search, filters) continue to keep the panel open until dismissed. The status item toggles the panel, and Command-W on Diff closes only Diff.
 
 ## Approaches
 
-Keep ordinary macOS window levels and avoid overlap through placement where possible. Making the Diff artificially float would let it obscure the panel and change how it behaves in other apps.
+An `NSPopover` anchored to `NSStatusItem` is attached as a child window of `NSStatusBarWindow` at `.statusBar` (level 25), which inherently floats over `.normal` (level 0) document windows. Dismissing the popover immediately (`animates = false` during close to avoid lingering fade-out occlusion on macOS 26/27) and keeping Diff at `.normal` level avoids all window-level hacks, cramped side-by-side resizing, and z-order occlusion during drag/resize/reactivation.

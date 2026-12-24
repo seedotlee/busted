@@ -20,6 +20,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private let popover = NSPopover()
     private var preferences: NSWindow?
     private var detail: NSWindow?
+    private weak var pendingFocus: NSWindow?
     private var fixture: URL?
     private var observers: [NSObjectProtocol] = []
     private var popoverMouseMonitors: [Any] = []
@@ -42,7 +43,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             let handled = MainActor.assumeIsolated { self?.handleWindowShortcut(event) == true }
             return handled ? nil : event
         }
-        // The panel and its Diff window remain open together until an outside click.
+        // Keep the popover open for inline panel actions; dismiss on outside clicks or when opening another window.
         popover.behavior = .applicationDefined
         popover.delegate = self
         popover.contentSize = NSSize(width: 410, height: 550)
@@ -59,7 +60,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         model.start()
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { model?.refreshPermission() }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model?.refreshPermission()
+        let window = pendingFocus
+        pendingFocus = nil
+        if let window, window.isVisible, !window.isMiniaturized { window.makeKeyAndOrderFront(nil) }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         stopPopoverMouseMonitors()
         if let windowShortcutMonitor { NSEvent.removeMonitor(windowShortcutMonitor) }
@@ -100,13 +107,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             return event
         }) { popoverMouseMonitors.append(monitor) }
         if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mouseDown, handler: { [weak self] _ in
-            MainActor.assumeIsolated { self?.popover.close() }
+            MainActor.assumeIsolated { self?.closePopoverFromOutsideClick() }
         }) { popoverMouseMonitors.append(monitor) }
     }
 
     func popoverDidClose(_ notification: Notification) {
         stopPopoverMouseMonitors()
         model.cancelActivityOperation()
+    }
+
+    private func closePopoverImmediately() {
+        guard popover.isShown else { return }
+        // On macOS 26/27 an animated close leaves the status-bar-level popover window visible during fade-out.
+        let previousAnimates = popover.animates
+        popover.animates = false
+        popover.close()
+        popover.animates = previousAnimates
+    }
+
+    private func closePopoverFromOutsideClick() {
+        pendingFocus = nil
+        closePopoverImmediately()
     }
 
     private func stopPopoverMouseMonitors() {
@@ -117,16 +138,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private func dismissPopoverIfOutside(_ event: NSEvent) {
         guard popover.isShown else { return }
         let panel = popover.contentViewController?.view.window
+        var clickedDetail: NSWindow?
         var window = event.window
         while let current = window {
-            if current === panel || current === detail { return }
+            if current === panel {
+                pendingFocus = nil
+                return
+            }
+            if current === detail { clickedDetail = current }
             window = current.parent
         }
         if let button = statusItem.button, let buttonWindow = button.window, event.window === buttonWindow,
            button.bounds.contains(button.convert(event.locationInWindow, from: nil)) {
             return // The status button toggles on mouse-up; do not close and reopen it.
         }
-        popover.close()
+        if let clickedDetail {
+            closePopoverImmediately()
+            show(clickedDetail)
+            return
+        }
+        closePopoverFromOutsideClick()
     }
 
     private func handleWindowShortcut(_ event: NSEvent) -> Bool {
@@ -145,7 +176,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     @objc private func togglePopover() {
         guard let button = statusItem.button else { return }
-        if popover.isShown { popover.performClose(nil) }
+        if popover.isShown { closePopoverImmediately() }
         else { model.refreshPermission(); popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
     }
 
@@ -160,6 +191,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
 
     private func showDetail(_ changes: [Change], initial: UUID?) {
+        let preferredScreen = popover.contentViewController?.view.window?.screen ?? statusItem.button?.window?.screen
+        closePopoverImmediately()
         let defaultSize = NSSize(width: 860, height: 580)
         let isNew = detail == nil
         let current = detail ?? makeWindow(title: "Busted · 变更详情", size: defaultSize, minimum: NSSize(width: 640, height: 410))
@@ -169,37 +202,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         host.sizingOptions = []
         current.contentViewController = host
         current.setContentSize(contentSize)
-        if isNew { current.center() }
-        placeDetailBesidePopover(current)
+        if isNew { center(current, on: preferredScreen) }
         detail = current
         show(current)
     }
 
-    private func placeDetailBesidePopover(_ window: NSWindow) {
-        guard popover.isShown, let panel = popover.contentViewController?.view.window,
-              let screen = panel.screen, window.frame.intersects(panel.frame) else { return }
-        let bounds = screen.visibleFrame
-        let frame = window.frame
-        guard frame.width <= bounds.width, frame.height <= bounds.height else { return }
-        let gap: CGFloat = 12
-        let x = min(max(frame.minX, bounds.minX), bounds.maxX - frame.width)
-        let y = min(max(frame.minY, bounds.minY), bounds.maxY - frame.height)
-        let origins = [
-            NSPoint(x: panel.frame.minX - gap - frame.width, y: y),
-            NSPoint(x: panel.frame.maxX + gap, y: y),
-            NSPoint(x: x, y: panel.frame.minY - gap - frame.height),
-            NSPoint(x: x, y: panel.frame.maxY + gap)
-        ]
-        if let origin = origins.first(where: { bounds.contains(NSRect(origin: $0, size: frame.size)) }) {
-            window.setFrameOrigin(origin)
-        }
-    }
-
     private func showPreferences() {
-        popover.performClose(nil)
+        let preferredScreen = popover.contentViewController?.view.window?.screen ?? statusItem.button?.window?.screen
+        closePopoverImmediately()
         if preferences == nil {
             let window = makeWindow(title: "Busted · 设置", size: NSSize(width: 680, height: 510), minimum: NSSize(width: 600, height: 460))
             window.contentViewController = NSHostingController(rootView: PreferencesView(model: model))
+            center(window, on: preferredScreen)
             preferences = window
         }
         if let preferences { show(preferences) }
@@ -211,7 +225,31 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         return window
     }
 
-    private func show(_ window: NSWindow) { NSApp.activate(); window.makeKeyAndOrderFront(nil) }
+    private func center(_ window: NSWindow, on screen: NSScreen?) {
+        guard let visible = (screen ?? window.screen ?? NSScreen.main)?.visibleFrame else {
+            window.center()
+            return
+        }
+        let size = window.frame.size
+        let x = visible.minX + max(0, (visible.width - size.width) / 2)
+        let y = visible.minY + max(0, (visible.height - size.height) * 0.6)
+        window.setFrameOrigin(NSPoint(x: floor(x), y: floor(y)))
+    }
+
+    private func activateApplication() {
+        // Menu-bar accessory apps cannot rely solely on cooperative NSApp.activate() when another app is frontmost.
+        NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        NSApp.activate()
+    }
+
+    private func show(_ window: NSWindow) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.level = .normal
+        pendingFocus = NSApp.isActive ? nil : window
+        activateApplication()
+        window.makeKeyAndOrderFront(nil)
+        if !window.isKeyWindow { window.orderFrontRegardless() }
+    }
 
     private func runSmoke(_ fixture: URL) {
         var wrote = false
@@ -254,17 +292,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private func checkWindowInteractions(opening change: Change, completion: @escaping ([String]) -> Void) {
         // Anchor the real popover to a visible test window: the menu bar can hide items when it is full.
         guard let preferences, let anchor = preferences.contentView else { completion(["missing popover test anchor"]); return }
-        popover.animates = false
-        if let screen = preferences.screen {
-            // Leave enough space beside the panel to exercise placement on a typical laptop display.
-            preferences.setFrameOrigin(NSPoint(x: screen.visibleFrame.minX + 12, y: preferences.frame.minY))
-        }
         popover.show(relativeTo: NSRect(x: 16, y: anchor.bounds.midY, width: 24, height: 24), of: anchor, preferredEdge: .maxX)
         guard popover.isShown else { completion(["menu-bar popover did not open"]); return }
         model.open(change)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self, let detail = self.detail, detail.isVisible else { completion(["missing detail window"]); return }
             var failures: [String] = []
+            if self.popover.isShown {
+                failures.append("opening Diff left the popover open over it")
+            }
+            if detail.level != .normal {
+                failures.append("Diff window level changed to \(detail.level.rawValue)")
+            }
             if !detail.canBecomeKey || (NSApp.isActive && !detail.isKeyWindow) {
                 failures.append("opening Diff did not give it keyboard focus")
             }
@@ -276,22 +315,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                     failures.append("Diff pane is clipped: \(panes)")
                 }
             } else { failures.append("Diff window is missing the two-pane layout") }
-            if !self.popover.isShown {
-                failures.append("opening Diff dismissed the popover")
-                self.popover.show(relativeTo: NSRect(x: 16, y: anchor.bounds.midY, width: 24, height: 24), of: anchor, preferredEdge: .maxX)
-            }
-            if let panel = self.popover.contentViewController?.view.window, let screen = panel.screen {
-                let available = screen.visibleFrame
-                let sideSpace = max(panel.frame.minX - available.minX, available.maxX - panel.frame.maxX)
-                if sideSpace >= detail.frame.width + 16 && available.height >= detail.frame.height {
-                    // Simulate a Diff previously dragged under the popover before opening another record.
-                    detail.setFrameOrigin(panel.frame.origin)
-                    self.model.open(change)
-                    if detail.frame.intersects(panel.frame) { failures.append("reopening Diff left it underneath the panel") }
-                    if !available.contains(detail.frame) { failures.append("adjacent Diff is clipped by the display") }
-                }
-            }
-            self.checkOpenPopover(detail: detail, preferences: preferences) { completion(failures + $0) }
+            self.checkOpenPopover(detail: detail, preferences: preferences, anchor: anchor) { completion(failures + $0) }
         }
     }
 
@@ -300,8 +324,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         return view.subviews.lazy.compactMap { self.findSplitView(in: $0) }.first
     }
 
-    private func checkOpenPopover(detail: NSWindow, preferences: NSWindow, completion: @escaping ([String]) -> Void) {
-        guard popover.isShown else { completion(["menu-bar popover did not open"]); return }
+    private func checkOpenPopover(detail: NSWindow, preferences: NSWindow, anchor: NSView, completion: @escaping ([String]) -> Void) {
+        popover.show(relativeTo: NSRect(x: 16, y: anchor.bounds.midY, width: 24, height: 24), of: anchor, preferredEdge: .maxX)
+        guard popover.isShown else { completion(["menu-bar popover did not reopen"]); return }
         func mouseDown(in window: NSWindow) -> NSEvent? {
             NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 1, y: 1), modifierFlags: [],
                                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
@@ -316,15 +341,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         NSApp.sendEvent(inDetail)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self else { return }
-            let dismissedByDiff = !self.popover.isShown
-            NSApp.sendEvent(commandW)
             var failures: [String] = []
-            if dismissedByDiff { failures.append("clicking Diff dismissed the popover") }
+            if self.popover.isShown { failures.append("clicking Diff did not dismiss the popover") }
+            if !detail.isVisible { failures.append("clicking Diff unexpectedly closed it") }
+            if detail.level != .normal { failures.append("clicking Diff altered its window level to \(detail.level.rawValue)") }
+            if NSApp.isActive && !detail.isKeyWindow { failures.append("clicking Diff did not focus it") }
+            NSApp.sendEvent(commandW)
             if detail.isVisible { failures.append("Command-W did not close detail window") }
             if !preferences.isVisible { failures.append("Command-W closed the wrong window") }
-            if !dismissedByDiff && !self.popover.isShown { failures.append("Command-W closed the popover") }
-            NSApp.sendEvent(outside)
-            if self.popover.isShown { failures.append("outside click did not dismiss popover") }
+            self.popover.show(relativeTo: NSRect(x: 16, y: anchor.bounds.midY, width: 24, height: 24), of: anchor, preferredEdge: .maxX)
+            if !self.popover.isShown {
+                failures.append("menu-bar popover did not reopen for outside-click check")
+            } else {
+                NSApp.sendEvent(outside)
+                if self.popover.isShown { failures.append("outside click did not dismiss popover") }
+            }
             completion(failures)
         }
     }
@@ -380,7 +411,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                 guard self.popover.isShown, FileManager.default.fileExists(atPath: candidate.path) else {
                     finish("FAIL: panel closed or Skill removed before confirmation"); return
                 }
-                self.popover.close()
+                self.closePopoverImmediately()
                 self.model.confirmActivityOperation()
                 guard self.model.activityOperation == nil, FileManager.default.fileExists(atPath: candidate.path) else {
                     finish("FAIL: dismissing the panel did not cancel an unconfirmed removal"); return
